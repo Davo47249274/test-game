@@ -1,0 +1,1310 @@
+<!DOCTYPE html>
+<html lang="fa" dir="ltr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>مرغ از خیابان رد شو</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #87ceeb; touch-action: none; font-family: monospace; }
+  canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; }
+  #ui { position: fixed; top: 0; left: 0; right: 0; padding: 12px; display: flex; justify-content: space-between; color: #fff; font-size: 16px; text-shadow: 2px 2px 0 #000; pointer-events: none; z-index: 5; }
+  #ui b { color: #ffd93d; }
+  #over { position: fixed; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; background: rgba(10,10,25,.88); color: #fff; z-index: 50; gap: 16px; }
+  #over h2 { font-size: 30px; color: #ff6b6b; }
+  #over p { font-size: 18px; }
+  #over .rec { color: #7dffb0; }
+  #over button { margin-top: 10px; padding: 14px 40px; font-size: 18px; font-family: monospace; background: #ffd93d; color: #1a1a2e; border: none; border-radius: 12px; font-weight: bold; }
+  .ctrl { position: fixed; bottom: 20px; z-index: 10; display: flex; gap: 8px; }
+  .btn { width: 72px; height: 72px; border-radius: 14px; background: rgba(20,20,50,.8); border: 2px solid #4a4a7a; color: #fff; font-size: 28px; display: flex; align-items: center; justify-content: center; touch-action: none; user-select: none; -webkit-user-select: none; }
+  .btn:active { background: rgba(255,217,61,.6); border-color: #ffd93d; }
+  #pad { left: 50%; transform: translateX(-50%); display: grid; grid-template-columns: repeat(3, 72px); grid-template-rows: repeat(2, 72px); gap: 6px; }
+  #pad .btn { width: 72px; height: 72px; }
+  #pad .empty { visibility: hidden; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="ui">
+  <div>امتیاز: <b id="score">0</b></div>
+  <div>رکورد: <b id="best">0</b></div>
+</div>
+
+<div class="ctrl" id="pad">
+  <div class="btn" data-dir="left">◀</div>
+  <div class="btn" data-dir="up">▲</div>
+  <div class="btn" data-dir="right">▶</div>
+  <div class="empty"></div>
+  <div class="btn" data-dir="down">▼</div>
+  <div class="empty"></div>
+</div>
+
+<div id="over">
+  <h2 id="overTitle">مرغه له شد! 🐔💥</h2>
+  <p>امتیاز: <span id="ovScore">0</span></p>
+  <p class="rec">رکورد: <span id="ovBest">0</span></p>
+  <button id="restart">دوباره</button>
+</div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+const COLS = 12;
+const START_GRASS_ROWS = 3;
+
+let W, H, DPR, TILE, BASE_X, BASE_Y;
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = canvas.clientWidth; H = canvas.clientHeight;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  TILE = Math.min(W / COLS, H / 9);
+  BASE_X = (W - TILE * COLS) / 2;
+  BASE_Y = H - TILE * 9;
+}
+window.addEventListener('resize', resize);
+
+const G = {
+  running: false,
+  score: 0,
+  best: +(localStorage.getItem('chicken_best') || 0),
+  chickenRow: 0,
+  chickenCol: Math.floor(COLS / 2),
+  visualY: 0,
+  visualX: Math.floor(COLS / 2),
+  targetRow: 0,
+  targetCol: Math.floor(COLS / 2),
+  moving: false,
+  facing: 'right',
+  strips: [],
+  t: 0,
+  cameraRow: 0,
+  particles: [],
+  weather: 'clear',
+  rainDrops: [],
+  clouds: [],
+};
+
+function buildStrips() {
+  G.strips = [];
+  for (let r = 0; r < START_GRASS_ROWS; r++) {
+    G.strips.push({ row: r, type: 'grass' });
+  }
+  let row = START_GRASS_ROWS;
+  let roadCount = 0;
+  let lastWasRail = false;
+  let lastWasRoad = false;
+
+  while (row < 250) {
+    const roll = Math.random();
+
+    if (lastWasRoad && roll < 0.10) {
+      const bridges = [
+        { start: 1, w: 3 },
+        { start: 8, w: 3 },
+      ];
+      for (let depth = 0; depth < 2; depth++) {
+        G.strips.push({ row, type: 'river', depth, bridges, totalDepth: 2 });
+        row++;
+      }
+      lastWasRoad = false;
+      lastWasRail = false;
+      continue;
+    }
+
+    const wantRail = !lastWasRail && !lastWasRoad && roll < 0.10;
+    if (wantRail) {
+      const dir = Math.random() > 0.5 ? 1 : -1;
+      G.strips.push({
+        row, type: 'rail', dir,
+        trainX: -3000 - Math.random() * 2000,
+        trainActive: false,
+        warningOn: false,
+        nextTrainAt: G.t + 2 + Math.random() * 4,
+        trainSpeed: 320 + Math.random() * 100,
+        trainLength: TILE * 12,
+      });
+      row++;
+      lastWasRail = true;
+      lastWasRoad = false;
+      G.strips.push({ row, type: 'grass' });
+      row++;
+      continue;
+    }
+
+    const laneCount = 1 + Math.floor(Math.random() * 3);
+    let busLaneIndex = -1;
+    if (laneCount >= 2 && Math.random() < 0.22) {
+      busLaneIndex = Math.floor(Math.random() * laneCount);
+    }
+
+    for (let l = 0; l < laneCount; l++) {
+      const dir = Math.random() > 0.5 ? 1 : -1;
+      const speed = 90 + Math.random() * 120 + roadCount * 8;
+      const cars = [];
+
+      if (l === busLaneIndex) {
+        const busCount = 1 + Math.floor(Math.random() * 2);
+        for (let i = 0; i < busCount; i++) {
+          cars.push({
+            x: (i / busCount) * (COLS * TILE) + Math.random() * TILE * 3,
+            w: TILE * 4.4, h: TILE * 0.9,
+            isBus: true, color: '#ffb703', dir,
+          });
+        }
+      } else {
+        const carCount = 2 + Math.floor(Math.random() * 2);
+        for (let i = 0; i < carCount; i++) {
+          cars.push({
+            x: (i / carCount) * (COLS * TILE) + Math.random() * TILE,
+            w: TILE * 1.425, h: TILE * 0.75,
+            isBus: false,
+            color: ['#ff4757', '#2ed573', '#1e90ff', '#ffa502', '#a55eea', '#ff6348', '#00d2d3'][(Math.random() * 7) | 0],
+            dir,
+          });
+        }
+      }
+      G.strips.push({ row, type: 'road', dir, speed, cars });
+      row++;
+    }
+    roadCount++;
+    lastWasRail = false;
+    lastWasRoad = true;
+    const grassCount = 1 + Math.floor(Math.random() * 2);
+    for (let g = 0; g < grassCount; g++) {
+      const strip = { row, type: 'grass' };
+      const roll2 = Math.random();
+
+      if (roll2 < 0.25) {
+        const col = Math.floor(Math.random() * (COLS - 1));
+        strip.obstacle = { kind: 'rock', col, w: 2 };
+      } else if (roll2 < 0.40) {
+        const col = Math.floor(Math.random() * (COLS - 1));
+        strip.obstacle = { kind: 'scaffold', col, w: 2 };
+      } else if (roll2 < 0.50) {
+        const col = 1 + Math.floor(Math.random() * (COLS - 2));
+        strip.obstacle = { kind: 'well', col, w: 1 };
+      }
+
+      G.strips.push(strip);
+      row++;
+    }
+  }
+}
+
+function getStrip(row) {
+  if (row < 0) return { row, type: 'grass' };
+  if (row >= G.strips.length) return { row, type: 'grass' };
+  return G.strips[row];
+}
+
+function tryMove(dx, dy) {
+  if (!G.running || G.moving) return;
+  const newRow = G.targetRow + dy;
+  let newCol = G.targetCol + dx;
+  if (newCol < 0) newCol = COLS - 1;
+  if (newCol >= COLS) newCol = 0;
+  if (newRow < 0) return;
+
+  const targetStrip = getStrip(newRow);
+  let blocked = false;
+
+  if (targetStrip.type === 'grass' && targetStrip.obstacle) {
+    const ob = targetStrip.obstacle;
+    if (ob.kind === 'rock' || ob.kind === 'scaffold') {
+      if (newCol >= ob.col && newCol < ob.col + ob.w) blocked = true;
+    } else if (ob.kind === 'well') {
+      const leftSign = ob.col - 1;
+      const rightSign = ob.col + 1;
+      if (newCol === leftSign || newCol === rightSign) blocked = true;
+    }
+  }
+
+  if (blocked) {
+    if (dx > 0) G.facing = 'right';
+    else if (dx < 0) G.facing = 'left';
+    return;
+  }
+
+  if (dx > 0) G.facing = 'right';
+  else if (dx < 0) G.facing = 'left';
+
+  G.targetRow = newRow;
+  G.targetCol = newCol;
+  G.moving = true;
+}
+
+document.querySelectorAll('.btn[data-dir]').forEach(b => {
+  const handler = e => {
+    e.preventDefault();
+    const d = b.dataset.dir;
+    if (d === 'up') tryMove(0, 1);
+    if (d === 'down') tryMove(0, -1);
+    if (d === 'left') tryMove(-1, 0);
+    if (d === 'right') tryMove(1, 0);
+  };
+  b.addEventListener('touchstart', handler, { passive: false });
+  b.addEventListener('mousedown', handler);
+});
+
+window.addEventListener('keydown', e => {
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+  if (e.key === 'ArrowUp' || e.key === 'w') tryMove(0, 1);
+  if (e.key === 'ArrowDown' || e.key === 's') tryMove(0, -1);
+  if (e.key === 'ArrowLeft' || e.key === 'a') tryMove(-1, 0);
+  if (e.key === 'ArrowRight' || e.key === 'd') tryMove(1, 0);
+});
+
+document.getElementById('restart').addEventListener('click', () => reset());
+
+function reset() {
+  G.running = true;
+  G.score = 0;
+  G.chickenRow = 0;
+  G.chickenCol = Math.floor(COLS / 2);
+  G.visualY = 0;
+  G.visualX = Math.floor(COLS / 2);
+  G.targetRow = 0;
+  G.targetCol = Math.floor(COLS / 2);
+  G.moving = false;
+  G.facing = 'right';
+  G.cameraRow = -4.5;
+  G.t = 0;
+  G.particles = [];
+  G.rainDrops = [];
+  G.clouds = [];
+
+  const weatherRoll = Math.random();
+  if (weatherRoll < 1/3) {
+    G.weather = 'clear';
+  } else if (weatherRoll < 2/3) {
+    G.weather = 'rain';
+    for (let i = 0; i < 5; i++) {
+      G.clouds.push({
+        x: Math.random() * W,
+        y: -40 - Math.random() * 40,
+        w: 120 + Math.random() * 80,
+        h: 40 + Math.random() * 20,
+        speed: 10 + Math.random() * 20,
+      });
+    }
+  } else {
+    G.weather = 'snow';
+    for (let i = 0; i < 4; i++) {
+      G.clouds.push({
+        x: Math.random() * W,
+        y: -40 - Math.random() * 40,
+        w: 130 + Math.random() * 70,
+        h: 45 + Math.random() * 20,
+        speed: 8 + Math.random() * 15,
+      });
+    }
+  }
+
+  buildStrips();
+  document.getElementById('over').style.display = 'none';
+  updateUI();
+}
+
+function spawnFeathers(cx, cy, count) {
+  for (let i = 0; i < count; i++) {
+    G.particles.push({
+      type: 'feather',
+      x: cx, y: cy,
+      vx: (Math.random() - 0.5) * 300,
+      vy: -150 - Math.random() * 250,
+      life: 1.2 + Math.random() * 0.6,
+      maxLife: 1.8,
+      size: 4 + Math.random() * 4,
+      rot: Math.random() * Math.PI * 2,
+      rotSpeed: (Math.random() - 0.5) * 8,
+      color: Math.random() > 0.3 ? '#ffffff' : '#ffcc00',
+    });
+  }
+}
+
+function spawnWaterSplash(cx, cy, count) {
+  for (let i = 0; i < count; i++) {
+    G.particles.push({
+      type: 'water',
+      x: cx + (Math.random() - 0.5) * TILE * 0.6,
+      y: cy,
+      vx: (Math.random() - 0.5) * 200,
+      vy: -200 - Math.random() * 300,
+      life: 0.6 + Math.random() * 0.5,
+      maxLife: 1.1,
+      size: 2 + Math.random() * 4,
+      color: Math.random() > 0.5 ? '#5a9be5' : '#3a7bd5',
+    });
+  }
+}
+
+function update(dt) {
+  G.t += dt;
+
+  for (let i = G.particles.length - 1; i >= 0; i--) {
+    const p = G.particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += (p.type === 'feather' ? 400 : 900) * dt;
+    p.vx *= 0.98;
+    if (p.type === 'feather') p.rot += p.rotSpeed * dt;
+    p.life -= dt;
+    if (p.life <= 0) G.particles.splice(i, 1);
+  }
+
+  // بارون
+  if (G.weather === 'rain') {
+    for (const cloud of G.clouds) {
+      cloud.x += cloud.speed * dt;
+      if (cloud.x > W + 200) cloud.x = -200;
+    }
+    for (let i = 0; i < 3; i++) {
+      G.rainDrops.push({
+        x: Math.random() * W,
+        y: -10,
+        vy: 500 + Math.random() * 300,
+        len: 10 + Math.random() * 10,
+      });
+    }
+    for (let i = G.rainDrops.length - 1; i >= 0; i--) {
+      const drop = G.rainDrops[i];
+      drop.y += drop.vy * dt;
+      if (drop.y > H) G.rainDrops.splice(i, 1);
+    }
+  }
+
+  // برف
+  if (G.weather === 'snow') {
+    for (const cloud of G.clouds) {
+      cloud.x += cloud.speed * dt;
+      if (cloud.x > W + 200) cloud.x = -200;
+    }
+    for (let i = 0; i < 1; i++) {
+      G.rainDrops.push({
+        x: Math.random() * W,
+        y: -10,
+        vy: 60 + Math.random() * 80,
+        len: 0,
+        isSnow: true,
+        sway: Math.random() * Math.PI * 2,
+        swaySpeed: 1 + Math.random() * 2,
+        size: 0.5 + Math.random() * 1.0,
+      });
+    }
+    for (let i = G.rainDrops.length - 1; i >= 0; i--) {
+      const drop = G.rainDrops[i];
+      drop.y += drop.vy * dt;
+      if (drop.isSnow) {
+        drop.sway += drop.swaySpeed * dt;
+        drop.x += Math.sin(drop.sway) * 20 * dt;
+      }
+      if (drop.y > H) G.rainDrops.splice(i, 1);
+    }
+  }
+
+  if (!G.running) return;
+
+  if (G.moving) {
+    const speed = 8;
+    let dx = G.targetCol - G.visualX;
+    if (dx > COLS / 2) dx -= COLS;
+    if (dx < -COLS / 2) dx += COLS;
+    const dy = G.targetRow - G.visualY;
+    const dist = Math.hypot(dx, dy);
+
+    if (dist < 0.08) {
+      G.visualX = Math.round(G.targetCol);
+      G.visualY = Math.round(G.targetRow);
+      G.chickenCol = Math.round(G.targetCol);
+      G.chickenRow = Math.round(G.targetRow);
+      G.moving = false;
+      if (G.chickenRow > G.score) {
+        G.score = G.chickenRow;
+        updateUI();
+      }
+    } else {
+      const step = Math.min(1, speed * dt);
+      G.visualX += (dx / dist) * step;
+      G.visualY += (dy / dist) * step;
+      if (G.visualX < -0.5) G.visualX += COLS;
+      if (G.visualX >= COLS - 0.5) G.visualX -= COLS;
+    }
+  } else {
+    G.visualX = G.chickenCol;
+    G.visualY = G.chickenRow;
+  }
+
+  for (const strip of G.strips) {
+    if (strip.type === 'road') {
+      for (const car of strip.cars) {
+        car.x += strip.dir * strip.speed * dt;
+        const maxX = COLS * TILE;
+        if (strip.dir > 0 && car.x > maxX + TILE) car.x = -car.w - TILE;
+        if (strip.dir < 0 && car.x < -car.w - TILE) car.x = maxX + TILE;
+      }
+    } else if (strip.type === 'rail') {
+      if (!strip.trainActive && G.t >= strip.nextTrainAt) {
+        strip.trainActive = true;
+        strip.warningOn = true;
+        strip.trainX = strip.dir > 0 ? -strip.trainLength - TILE * 2 : COLS * TILE + TILE * 2;
+      }
+      if (strip.trainActive) {
+        strip.trainX += strip.dir * strip.trainSpeed * dt;
+        if (strip.dir > 0 && strip.trainX > COLS * TILE + strip.trainLength + TILE * 2) {
+          strip.trainActive = false;
+          strip.warningOn = false;
+          strip.nextTrainAt = G.t + 3 + Math.random() * 5;
+        }
+        if (strip.dir < 0 && strip.trainX < -strip.trainLength - TILE * 2) {
+          strip.trainActive = false;
+          strip.warningOn = false;
+          strip.nextTrainAt = G.t + 3 + Math.random() * 5;
+        }
+      }
+    }
+  }
+
+  const targetCam = G.chickenRow - 3;
+  G.cameraRow += (targetCam - G.cameraRow) * Math.min(1, dt * 4);
+
+  const rowNow = G.chickenRow;
+  const strip = getStrip(rowNow);
+  const myCX = BASE_X + G.chickenCol * TILE + TILE / 2;
+  const myW = TILE * 0.5;
+  const myH = TILE * 0.6;
+  const rowScreenY = screenYForRow(rowNow);
+  const myCY = rowScreenY + TILE / 2;
+
+  if (strip.type === 'road') {
+    for (const car of strip.cars) {
+      const carX = BASE_X + car.x;
+      const carY = rowScreenY + TILE * 0.125;
+      if (myCX - myW/2 < carX + car.w && myCX + myW/2 > carX &&
+          myCY - myH/2 < carY + car.h && myCY + myH/2 > carY) {
+        gameOver('crash', myCX, myCY);
+        return;
+      }
+    }
+  } else if (strip.type === 'rail' && strip.trainActive) {
+    const trainX = BASE_X + strip.trainX;
+    const trainY = rowScreenY + TILE * 0.05;
+    const trainH = TILE * 0.9;
+    if (myCX - myW/2 < trainX + strip.trainLength && myCX + myW/2 > trainX &&
+        myCY - myH/2 < trainY + trainH && myCY + myH/2 > trainY) {
+      gameOver('crash', myCX, myCY);
+      return;
+    }
+  } else if (strip.type === 'river') {
+    const col = G.chickenCol;
+    let onBridge = false;
+    for (const b of strip.bridges) {
+      if (col >= b.start && col < b.start + b.w) { onBridge = true; break; }
+    }
+    if (!onBridge) {
+      gameOver('drown', myCX, myCY);
+      return;
+    }
+  } else if (strip.type === 'grass' && strip.obstacle) {
+    const ob = strip.obstacle;
+    if (ob.kind === 'well' && G.chickenCol === ob.col) {
+      gameOver('fell', myCX, myCY);
+      return;
+    }
+  }
+}
+
+function screenYForRow(row) {
+  return BASE_Y - (row - G.cameraRow) * TILE;
+}
+
+function gameOver(type, cx, cy) {
+  G.running = false;
+  if (G.score > G.best) {
+    G.best = G.score;
+    localStorage.setItem('chicken_best', G.best);
+  }
+
+  if (type === 'drown') {
+    spawnWaterSplash(cx, cy, 22);
+  } else {
+    spawnFeathers(cx, cy, 16);
+  }
+
+  setTimeout(() => {
+    const titleEl = document.getElementById('overTitle');
+    if (type === 'drown') {
+      titleEl.textContent = 'مرغه غرق شد! 🐔💧';
+      titleEl.style.color = '#5a9be5';
+    } else if (type === 'fell') {
+      titleEl.textContent = 'مرغه افتاد ترکید! 🐔💀';
+      titleEl.style.color = '#ffa502';
+    } else {
+      titleEl.textContent = 'مرغه له شد! 🐔💥';
+      titleEl.style.color = '#ff6b6b';
+    }
+    document.getElementById('ovScore').textContent = G.score;
+    document.getElementById('ovBest').textContent = G.best;
+    document.getElementById('over').style.display = 'flex';
+  }, 1200);
+
+  updateUI();
+}
+
+function updateUI() {
+  document.getElementById('score').textContent = G.score;
+  document.getElementById('best').textContent = G.best;
+}
+
+function drawGrassTile(x, y) {
+  ctx.fillStyle = '#9ae66e';
+  ctx.fillRect(x, y, TILE, TILE);
+  ctx.fillStyle = '#85d95c';
+  for (let i = 0; i < 3; i++) {
+    const gx = x + ((i * 19 + 7) % TILE);
+    const gy = y + ((i * 23 + 5) % TILE);
+    ctx.fillRect(gx, gy, 2, 2);
+  }
+  ctx.fillStyle = '#6bbf3f';
+  const blades = [
+    [0.15, 0.55], [0.32, 0.40], [0.48, 0.62],
+    [0.66, 0.45], [0.82, 0.58], [0.25, 0.72], [0.72, 0.75]
+  ];
+  for (const [fx, fy] of blades) {
+    const bx = x + fx * TILE;
+    const by = y + fy * TILE;
+    ctx.fillRect(bx, by - 4, 1.5, 4);
+    ctx.fillRect(bx + 2, by - 3, 1.5, 3);
+  }
+  ctx.fillStyle = '#aef07a';
+  for (const [fx, fy] of blades) {
+    ctx.fillRect(x + fx * TILE, y + fy * TILE - 5, 1, 1);
+  }
+}
+
+function drawRoadTile(x, y) {
+  ctx.fillStyle = '#5a5a6e';
+  ctx.fillRect(x, y, TILE, TILE);
+  ctx.fillStyle = '#ffe066';
+  const dashW = TILE * 0.4;
+  const gapW = TILE * 0.2;
+  const startX = x + gapW;
+  for (let i = 0; i < TILE; i += dashW + gapW) {
+    ctx.fillRect(startX + i, y + TILE / 2 - 2, dashW, 4);
+  }
+}
+
+function drawRailTile(x, y, strip) {
+  ctx.fillStyle = '#8a7a6a';
+  ctx.fillRect(x, y, TILE, TILE);
+  ctx.fillStyle = '#4a4a4a';
+  ctx.fillRect(x, y + TILE * 0.25, TILE, 3);
+  ctx.fillRect(x, y + TILE * 0.65, TILE, 3);
+  ctx.fillStyle = '#6a5a4a';
+  for (let i = 0; i < TILE; i += 8) {
+    ctx.fillRect(x + i, y + TILE * 0.25, 2, TILE * 0.45);
+  }
+}
+
+function drawRiverTile(x, y, col, strip) {
+  const waterGrad = ctx.createLinearGradient(x, y, x, y + TILE);
+  waterGrad.addColorStop(0, '#4a90d9');
+  waterGrad.addColorStop(0.5, '#3a7bd5');
+  waterGrad.addColorStop(1, '#2c5fa8');
+  ctx.fillStyle = waterGrad;
+  ctx.fillRect(x, y, TILE, TILE);
+
+  for (let wave = 0; wave < 3; wave++) {
+    const baseY = y + TILE * (0.2 + wave * 0.3);
+    ctx.fillStyle = wave % 2 === 0 ? 'rgba(150,200,255,0.45)' : 'rgba(100,160,230,0.35)';
+    for (let px = 0; px < TILE; px += 3) {
+      const phase = (px + col * TILE) * 0.2 + G.t * (2 + wave) + wave;
+      const off = Math.sin(phase) * 2;
+      ctx.fillRect(x + px, baseY + off, 3, 1.5);
+    }
+  }
+
+  const glintPhase = (G.t * 60 + col * 23) % TILE;
+  ctx.fillStyle = 'rgba(255,255,255,0.25)';
+  ctx.fillRect(x + glintPhase, y + TILE * 0.15, 6, 1.5);
+  ctx.fillRect(x + (glintPhase + TILE * 0.5) % TILE, y + TILE * 0.7, 4, 1);
+
+  for (const b of strip.bridges) {
+    if (col >= b.start && col < b.start + b.w) {
+      const isLeftEdge = col === b.start;
+      const isRightEdge = col === b.start + b.w - 1;
+
+      const woodGrad = ctx.createLinearGradient(x, y, x, y + TILE);
+      woodGrad.addColorStop(0, '#c08a4a');
+      woodGrad.addColorStop(0.5, '#a07040');
+      woodGrad.addColorStop(1, '#8a5a30');
+      ctx.fillStyle = woodGrad;
+      ctx.fillRect(x, y, TILE, TILE);
+
+      ctx.fillStyle = 'rgba(90,53,32,0.6)';
+      for (let i = 3; i < TILE; i += 6) {
+        ctx.fillRect(x, y + i, TILE, 1);
+      }
+
+      ctx.fillStyle = '#5a3520';
+      ctx.fillRect(x + 4, y + 5, 2, 2);
+      ctx.fillRect(x + TILE - 6, y + 5, 2, 2);
+      ctx.fillRect(x + 4, y + TILE - 7, 2, 2);
+      ctx.fillRect(x + TILE - 6, y + TILE - 7, 2, 2);
+
+      if (isLeftEdge || isRightEdge) {
+        const nx = isLeftEdge ? x + 4 : x + TILE - 10;
+        ctx.fillStyle = '#5a3520';
+        ctx.fillRect(nx - 2, y, 10, TILE);
+        ctx.fillStyle = '#8a5a30';
+        ctx.fillRect(nx, y, 6, TILE);
+        ctx.fillStyle = '#c08a4a';
+        ctx.fillRect(nx - 1, y + 2, 8, 6);
+        ctx.fillRect(nx - 1, y + TILE - 8, 8, 6);
+        ctx.fillStyle = '#5a3520';
+        ctx.fillRect(nx + 1, y, 4, TILE);
+        ctx.fillStyle = '#a07040';
+        ctx.fillRect(nx + 2, y, 2, TILE);
+      }
+
+      if (strip.depth === 0) {
+        ctx.fillStyle = '#5a3520';
+        ctx.fillRect(x, y, TILE, 4);
+        ctx.fillStyle = '#c08a4a';
+        ctx.fillRect(x, y + 1, TILE, 2);
+      }
+      if (strip.depth === strip.totalDepth - 1) {
+        ctx.fillStyle = '#5a3520';
+        ctx.fillRect(x, y + TILE - 4, TILE, 4);
+        ctx.fillStyle = '#c08a4a';
+        ctx.fillRect(x, y + TILE - 3, TILE, 2);
+      }
+      break;
+    }
+  }
+}
+
+function drawWarningLight(x, y, strip) {
+  const cx = x;
+  const cy = y + TILE * 0.3;
+  ctx.fillStyle = '#333';
+  ctx.fillRect(cx - 4, cy - 2, 8, 10);
+
+  let lightColor, haloAlpha;
+  if (strip.warningOn) {
+    const blink = Math.sin(G.t * 12) > 0;
+    lightColor = blink ? '#ff0000' : '#880000';
+    haloAlpha = blink ? 0.35 : 0;
+  } else {
+    lightColor = '#3a1a1a';
+    haloAlpha = 0;
+  }
+  ctx.fillStyle = lightColor;
+  ctx.beginPath();
+  ctx.arc(cx, cy - 4, 5, 0, Math.PI * 2);
+  ctx.fill();
+  if (haloAlpha > 0) {
+    ctx.fillStyle = `rgba(255,0,0,${haloAlpha})`;
+    ctx.beginPath();
+    ctx.arc(cx, cy - 4, 10, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawCar(car, roadScreenY) {
+  const x = BASE_X + car.x;
+  const y = roadScreenY + TILE * 0.125;
+  const cw = car.w;
+  const ch = car.h;
+
+  ctx.save();
+  if (car.dir < 0) {
+    ctx.translate(x + cw, y);
+    ctx.scale(-1, 1);
+    ctx.translate(-x, -y);
+  }
+
+  if (car.isBus) {
+    ctx.fillStyle = car.color;
+    ctx.fillRect(x, y, cw, ch);
+    ctx.fillStyle = 'rgba(0,0,0,0.15)';
+    ctx.fillRect(x, y, cw, ch * 0.08);
+    ctx.fillStyle = '#d99a00';
+    ctx.fillRect(x, y + ch * 0.75, cw, ch * 0.25);
+
+    const winCount = 5;
+    const winGap = 6;
+    const winStart = 10;
+    const winW = (cw - winStart * 2 - (winCount - 1) * winGap) / winCount;
+    for (let i = 0; i < winCount; i++) {
+      const wx = x + winStart + i * (winW + winGap);
+      ctx.fillStyle = '#4a6a8a';
+      ctx.fillRect(wx, y + ch * 0.15, winW, ch * 0.38);
+      ctx.fillStyle = 'rgba(150,200,255,0.4)';
+      ctx.fillRect(wx + 2, y + ch * 0.17, winW * 0.3, ch * 0.34);
+    }
+
+    ctx.fillStyle = '#4a6a8a';
+    ctx.fillRect(x + cw - 14, y + ch * 0.15, 8, ch * 0.5);
+    ctx.fillStyle = 'rgba(150,200,255,0.4)';
+    ctx.fillRect(x + cw - 12, y + ch * 0.17, 3, ch * 0.46);
+
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.fillRect(x + cw * 0.12, y + ch * 0.58, cw * 0.08, ch * 0.4);
+    ctx.fillStyle = '#333';
+    ctx.fillRect(x + cw * 0.17, y + ch * 0.75, 2, ch * 0.08);
+
+    ctx.fillStyle = '#fff3b0';
+    ctx.fillRect(x + cw - 6, y + ch * 0.62, 4, ch * 0.12);
+    ctx.fillStyle = '#ff3333';
+    ctx.fillRect(x + 2, y + ch * 0.62, 3, ch * 0.12);
+
+    ctx.fillStyle = '#333';
+    ctx.fillRect(x + cw - 3, y + ch * 0.85, 3, ch * 0.15);
+    ctx.fillRect(x, y + ch * 0.85, 3, ch * 0.15);
+
+    ctx.fillStyle = '#111';
+    ctx.fillRect(x + cw * 0.08, y + ch * 0.82, cw * 0.13, ch * 0.18);
+    ctx.fillRect(x + cw * 0.78, y + ch * 0.82, cw * 0.13, ch * 0.18);
+    ctx.fillStyle = '#aaa';
+    ctx.fillRect(x + cw * 0.11, y + ch * 0.86, cw * 0.05, ch * 0.08);
+    ctx.fillRect(x + cw * 0.81, y + ch * 0.86, cw * 0.05, ch * 0.08);
+
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    ctx.fillRect(x, y + ch * 0.57, cw, 1.5);
+  } else {
+    ctx.fillStyle = car.color;
+    ctx.fillRect(x, y + ch * 0.15, cw, ch * 0.7);
+    ctx.fillRect(x + cw * 0.2, y, cw * 0.55, ch * 0.35);
+
+    ctx.fillStyle = '#4a6a8a';
+    ctx.beginPath();
+    ctx.moveTo(x + cw * 0.72, y + ch * 0.05);
+    ctx.lineTo(x + cw * 0.78, y + ch * 0.3);
+    ctx.lineTo(x + cw * 0.68, y + ch * 0.3);
+    ctx.lineTo(x + cw * 0.65, y + ch * 0.05);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(x + cw * 0.25, y + ch * 0.05);
+    ctx.lineTo(x + cw * 0.3, y + ch * 0.05);
+    ctx.lineTo(x + cw * 0.33, y + ch * 0.3);
+    ctx.lineTo(x + cw * 0.22, y + ch * 0.3);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = '#6a9ac0';
+    ctx.fillRect(x + cw * 0.32, y + ch * 0.08, cw * 0.34, ch * 0.22);
+    ctx.fillStyle = car.color;
+    ctx.fillRect(x + cw * 0.48, y + ch * 0.05, cw * 0.03, ch * 0.28);
+
+    ctx.fillStyle = '#fff3b0';
+    ctx.fillRect(x + cw * 0.9, y + ch * 0.35, cw * 0.08, ch * 0.15);
+    ctx.fillStyle = '#ff3333';
+    ctx.fillRect(x + cw * 0.02, y + ch * 0.35, cw * 0.06, ch * 0.15);
+
+    ctx.fillStyle = '#333';
+    ctx.fillRect(x + cw * 0.95, y + ch * 0.55, cw * 0.05, ch * 0.25);
+    ctx.fillRect(x, y + ch * 0.55, cw * 0.05, ch * 0.25);
+
+    ctx.fillStyle = '#111';
+    ctx.fillRect(x + cw * 0.12, y + ch * 0.72, cw * 0.18, ch * 0.28);
+    ctx.fillRect(x + cw * 0.70, y + ch * 0.72, cw * 0.18, ch * 0.28);
+    ctx.fillStyle = '#aaa';
+    ctx.fillRect(x + cw * 0.15, y + ch * 0.78, cw * 0.05, ch * 0.12);
+    ctx.fillRect(x + cw * 0.73, y + ch * 0.78, cw * 0.05, ch * 0.12);
+
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    ctx.fillRect(x, y + ch * 0.5, cw, 2);
+  }
+
+  ctx.restore();
+}
+
+function drawTrain(strip, roadScreenY) {
+  if (!strip.trainActive) return;
+  const x = BASE_X + strip.trainX;
+  const y = roadScreenY + TILE * 0.06;
+  const h = TILE * 0.88;
+  const len = strip.trainLength;
+
+  ctx.save();
+  if (strip.dir < 0) {
+    ctx.translate(x + len, y);
+    ctx.scale(-1, 1);
+    ctx.translate(-x, -y);
+  }
+
+  ctx.fillStyle = '#2c3e50';
+  ctx.fillRect(x, y, len, h);
+  ctx.fillStyle = '#3d5266';
+  ctx.fillRect(x, y, len, h * 0.1);
+  ctx.fillStyle = '#e74c3c';
+  ctx.fillRect(x, y + h * 0.62, len, h * 0.12);
+
+  const winCount = 14;
+  const winW = (len - 20) / winCount - 4;
+  for (let i = 0; i < winCount; i++) {
+    const wx = x + 10 + i * ((len - 20) / winCount);
+    ctx.fillStyle = '#ffe066';
+    ctx.fillRect(wx, y + h * 0.15, winW, h * 0.32);
+    ctx.fillStyle = 'rgba(255,255,255,0.4)';
+    ctx.fillRect(wx + 1, y + h * 0.17, winW * 0.3, h * 0.28);
+  }
+
+  ctx.fillStyle = '#1a2530';
+  for (let i = 1; i < 4; i++) {
+    ctx.fillRect(x + (len / 4) * i - 2, y + h * 0.05, 4, h * 0.9);
+  }
+
+  ctx.fillStyle = '#111';
+  const wheelCount = 10;
+  for (let i = 0; i < wheelCount; i++) {
+    ctx.fillRect(x + 10 + i * (len - 20) / (wheelCount - 1), y + h * 0.82, 10, h * 0.18);
+    ctx.fillStyle = '#555';
+    ctx.fillRect(x + 12 + i * (len - 20) / (wheelCount - 1), y + h * 0.86, 4, h * 0.08);
+    ctx.fillStyle = '#111';
+  }
+
+  ctx.fillStyle = '#ff4757';
+  ctx.fillRect(x + len - 8, y, 8, h);
+  ctx.fillStyle = '#fff3b0';
+  ctx.fillRect(x + len - 5, y + h * 0.3, 4, h * 0.15);
+  ctx.fillStyle = '#333';
+  ctx.fillRect(x + len - 3, y + h * 0.08, 3, h * 0.1);
+
+  ctx.restore();
+}
+
+function drawChicken(cx, cy) {
+  const bob = G.moving ? Math.abs(Math.sin(G.t * 14)) * 3 : 0;
+  cy -= bob;
+
+  const s = TILE * 1.0;
+  const x = cx - s/2, y = cy - s/2;
+
+  ctx.fillStyle = 'rgba(0,0,0,.2)';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + s * 0.42, s * 0.28, s * 0.08, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(x + s*0.2, y + s*0.35, s*0.6, s*0.5);
+
+  const wingPhase = G.moving ? Math.sin(G.t * 28) : 0;
+  ctx.fillStyle = '#e8e8e8';
+  ctx.fillRect(x + s*0.15 + wingPhase * 2, y + s*0.45, s*0.15, s*0.3);
+
+  ctx.fillStyle = '#ffa502';
+  const legPhase = G.moving ? Math.sin(G.t * 28) : 0;
+  ctx.fillRect(x + s*0.3 + legPhase * 3, y + s*0.85, s*0.1, s*0.13);
+  ctx.fillRect(x + s*0.6 - legPhase * 3, y + s*0.85, s*0.1, s*0.13);
+
+  let headShift = 0;
+  if (G.facing === 'left') headShift = -s * 0.1;
+  else if (G.facing === 'right') headShift = s * 0.05;
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(x + s*0.3 + headShift, y + s*0.15, s*0.45, s*0.35);
+
+  ctx.fillStyle = '#ff3b3b';
+  ctx.fillRect(x + s*0.35 + headShift, y + s*0.08, s*0.12, s*0.14);
+  ctx.fillRect(x + s*0.5 + headShift, y + s*0.08, s*0.12, s*0.14);
+
+  if (G.facing === 'left') {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(x + s*0.4 + headShift, y + s*0.25, s*0.08, s*0.08);
+    ctx.fillStyle = '#ffa502';
+    ctx.fillRect(x + s*0.18 + headShift, y + s*0.28, s*0.15, s*0.09);
+  } else {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(x + s*0.55 + headShift, y + s*0.25, s*0.08, s*0.08);
+    ctx.fillStyle = '#ffa502';
+    ctx.fillRect(x + s*0.72 + headShift, y + s*0.28, s*0.15, s*0.09);
+  }
+}
+
+function drawObstacleRock(cx, cy) {
+  const s = TILE * 1.0;
+  const w = s * 1.9;
+
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + s * 0.35, w * 0.5, s * 0.12, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#6a6a7a';
+  ctx.beginPath();
+  ctx.moveTo(cx - w * 0.45, cy + s * 0.3);
+  ctx.lineTo(cx - w * 0.5, cy - s * 0.1);
+  ctx.lineTo(cx - w * 0.3, cy - s * 0.45);
+  ctx.lineTo(cx + w * 0.1, cy - s * 0.55);
+  ctx.lineTo(cx + w * 0.4, cy - s * 0.35);
+  ctx.lineTo(cx + w * 0.5, cy + s * 0.05);
+  ctx.lineTo(cx + w * 0.4, cy + s * 0.35);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = '#8a8a9a';
+  ctx.beginPath();
+  ctx.moveTo(cx - w * 0.3, cy - s * 0.45);
+  ctx.lineTo(cx + w * 0.1, cy - s * 0.55);
+  ctx.lineTo(cx + w * 0.4, cy - s * 0.35);
+  ctx.lineTo(cx + w * 0.1, cy - s * 0.2);
+  ctx.lineTo(cx - w * 0.25, cy - s * 0.15);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.fillStyle = 'rgba(200,200,220,0.6)';
+  ctx.beginPath();
+  ctx.moveTo(cx - w * 0.15, cy - s * 0.4);
+  ctx.lineTo(cx + w * 0.05, cy - s * 0.48);
+  ctx.lineTo(cx + w * 0.15, cy - s * 0.35);
+  ctx.lineTo(cx - w * 0.05, cy - s * 0.25);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = '#3a3a4a';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(cx - w * 0.1, cy - s * 0.1);
+  ctx.lineTo(cx, cy + s * 0.05);
+  ctx.lineTo(cx - w * 0.05, cy + s * 0.2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(cx + w * 0.2, cy - s * 0.15);
+  ctx.lineTo(cx + w * 0.15, cy + s * 0.1);
+  ctx.stroke();
+
+  ctx.fillStyle = '#4a4a5a';
+  ctx.beginPath();
+  ctx.moveTo(cx - w * 0.45, cy + s * 0.3);
+  ctx.lineTo(cx + w * 0.4, cy + s * 0.35);
+  ctx.lineTo(cx + w * 0.35, cy + s * 0.4);
+  ctx.lineTo(cx - w * 0.4, cy + s * 0.38);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawObstacleScaffold(cx, cy) {
+  const s = TILE * 1.0;
+  const w = s * 1.9;
+  const h = s * 1.3;
+
+  ctx.fillStyle = 'rgba(0,0,0,0.3)';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + s * 0.35, w * 0.5, s * 0.12, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#555';
+  ctx.fillRect(cx - w * 0.42, cy - h * 0.8, 6, h * 0.95);
+  ctx.fillRect(cx + w * 0.42 - 6, cy - h * 0.8, 6, h * 0.95);
+  ctx.fillRect(cx - w * 0.05, cy - h * 0.8, 6, h * 0.95);
+
+  const barCount = 4;
+  for (let i = 0; i < barCount; i++) {
+    const by = cy - h * 0.75 + i * (h * 0.7 / barCount);
+    ctx.fillStyle = '#e63946';
+    ctx.fillRect(cx - w * 0.45, by, w * 0.9, 8);
+    ctx.fillStyle = '#ffffff';
+    for (let j = 0; j < 6; j++) {
+      const sx = cx - w * 0.45 + j * (w * 0.9 / 6);
+      ctx.beginPath();
+      ctx.moveTo(sx, by);
+      ctx.lineTo(sx + 5, by);
+      ctx.lineTo(sx + 2, by + 8);
+      ctx.lineTo(sx - 3, by + 8);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  ctx.fillStyle = '#333';
+  ctx.fillRect(cx - w * 0.42, cy - h * 0.8, 8, 8);
+  ctx.fillRect(cx + w * 0.42 - 8, cy - h * 0.8, 8, 8);
+  ctx.fillRect(cx - w * 0.42, cy + h * 0.1, 8, 6);
+  ctx.fillRect(cx + w * 0.42 - 8, cy + h * 0.1, 8, 6);
+}
+
+function drawObstacleWell(cx, cy) {
+  const s = TILE * 1.0;
+
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + s * 0.35, s * 0.4, s * 0.12, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = '#7a7a8a';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + s * 0.15, s * 0.38, s * 0.15, 0, 0, Math.PI);
+  ctx.fill();
+
+  ctx.fillStyle = '#5a5a6a';
+  ctx.fillRect(cx - s * 0.38, cy - s * 0.1, s * 0.76, s * 0.3);
+
+  ctx.strokeStyle = '#3a3a4a';
+  ctx.lineWidth = 1;
+  for (let i = 0; i < 3; i++) {
+    const by = cy - s * 0.1 + i * (s * 0.1);
+    ctx.beginPath();
+    ctx.moveTo(cx - s * 0.38, by);
+    ctx.lineTo(cx + s * 0.38, by);
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = '#0a0a0a';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy - s * 0.1, s * 0.35, s * 0.12, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#8a8a9a';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy - s * 0.1, s * 0.35, s * 0.12, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.fillStyle = '#8a5a30';
+  ctx.fillRect(cx + s * 0.15, cy - s * 0.3, s * 0.12, s * 0.1);
+  ctx.strokeStyle = '#5a3520';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(cx + s * 0.15, cy - s * 0.3);
+  ctx.lineTo(cx + s * 0.21, cy - s * 0.4);
+  ctx.lineTo(cx + s * 0.27, cy - s * 0.3);
+  ctx.stroke();
+}
+
+function drawObstacleSign(cx, cy, tilt) {
+  const s = TILE * 0.9;
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(tilt);
+
+  ctx.fillStyle = '#666';
+  ctx.fillRect(-3, 0, 6, s * 0.6);
+
+  ctx.fillStyle = '#ffcc00';
+  ctx.beginPath();
+  ctx.moveTo(0, -s * 0.5);
+  ctx.lineTo(s * 0.35, s * 0.05);
+  ctx.lineTo(-s * 0.35, s * 0.05);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.moveTo(0, -s * 0.5);
+  ctx.lineTo(s * 0.35, s * 0.05);
+  ctx.lineTo(-s * 0.35, s * 0.05);
+  ctx.closePath();
+  ctx.stroke();
+
+  ctx.fillStyle = '#000';
+  ctx.fillRect(-2.5, -s * 0.35, 5, s * 0.2);
+  ctx.fillRect(-2.5, -s * 0.1, 5, 5);
+
+  ctx.restore();
+}
+
+function drawParticles() {
+  for (const p of G.particles) {
+    const a = Math.max(0, p.life / p.maxLife);
+    ctx.globalAlpha = a;
+    if (p.type === 'feather') {
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(p.rot);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(-p.size/2, -p.size/4, p.size, p.size/2);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+function render() {
+  ctx.fillStyle = '#87ceeb';
+  ctx.fillRect(0, 0, W, H);
+
+  const firstRow = Math.floor(G.cameraRow) - 10;
+  const lastRow = Math.floor(G.cameraRow) + Math.ceil(H / TILE) + 10;
+
+  for (let r = firstRow; r <= lastRow; r++) {
+    const strip = getStrip(r);
+    if (!strip) continue;
+    const y = screenYForRow(r);
+    if (y < -TILE * 8 || y > H + TILE * 8) continue;
+    if (strip.type === 'grass') {
+      for (let c = 0; c < COLS; c++) drawGrassTile(BASE_X + c * TILE, y);
+      if (strip.obstacle) {
+        const ob = strip.obstacle;
+        if (ob.kind === 'rock') {
+          const obsX = BASE_X + (ob.col + ob.w / 2) * TILE;
+          const obsY = y + TILE * 0.55;
+          drawObstacleRock(obsX, obsY);
+        } else if (ob.kind === 'scaffold') {
+          const obsX = BASE_X + (ob.col + ob.w / 2) * TILE;
+          const obsY = y + TILE * 0.55;
+          drawObstacleScaffold(obsX, obsY);
+        } else if (ob.kind === 'well') {
+          const wellX = BASE_X + ob.col * TILE + TILE / 2;
+          const wellY = y + TILE * 0.55;
+          drawObstacleWell(wellX, wellY);
+          const leftSignX = BASE_X + (ob.col - 1) * TILE + TILE / 2;
+          const rightSignX = BASE_X + (ob.col + 1) * TILE + TILE / 2;
+          drawObstacleSign(leftSignX, y + TILE * 0.55, -0.2);
+          drawObstacleSign(rightSignX, y + TILE * 0.55, 0.2);
+        }
+      }
+    } else if (strip.type === 'road') {
+      for (let c = 0; c < COLS; c++) drawRoadTile(BASE_X + c * TILE, y);
+    } else if (strip.type === 'rail') {
+      for (let c = 0; c < COLS; c++) drawRailTile(BASE_X + c * TILE, y, strip);
+    } else if (strip.type === 'river') {
+      for (let c = 0; c < COLS; c++) drawRiverTile(BASE_X + c * TILE, y, c, strip);
+    }
+  }
+
+  for (let r = firstRow; r <= lastRow; r++) {
+    const strip = getStrip(r);
+    if (!strip || strip.type !== 'rail') continue;
+    const y = screenYForRow(r);
+    if (y < -TILE * 8 || y > H + TILE * 8) continue;
+    drawWarningLight(BASE_X + TILE * 0.9, y, strip);
+    drawWarningLight(BASE_X + (COLS - 0.9) * TILE, y, strip);
+  }
+
+  for (let r = firstRow; r <= lastRow; r++) {
+    const strip = getStrip(r);
+    if (!strip || strip.type !== 'road') continue;
+    const y = screenYForRow(r);
+    if (y < -TILE * 8 || y > H + TILE * 8) continue;
+    for (const car of strip.cars) drawCar(car, y);
+  }
+
+  for (let r = firstRow; r <= lastRow; r++) {
+    const strip = getStrip(r);
+    if (!strip || strip.type !== 'rail') continue;
+    const y = screenYForRow(r);
+    if (y < -TILE * 8 || y > H + TILE * 8) continue;
+    drawTrain(strip, y);
+  }
+
+  if (G.running) {
+    const cy = screenYForRow(G.visualY) + TILE / 2;
+    let cx = BASE_X + G.visualX * TILE + TILE / 2;
+    ctx.fillStyle = 'rgba(0,0,0,.25)';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy + TILE * 0.42, TILE * 0.28, TILE * 0.1, 0, 0, Math.PI * 2);
+    ctx.fill();
+    drawChicken(cx, cy);
+
+    if (G.visualX < 0.5) {
+      const cx2 = BASE_X + (G.visualX + COLS) * TILE + TILE / 2;
+      if (cx2 < BASE_X + COLS * TILE + TILE) {
+        ctx.globalAlpha = 0.4;
+        drawChicken(cx2, cy);
+        ctx.globalAlpha = 1;
+      }
+    } else if (G.visualX > COLS - 0.5) {
+      const cx2 = BASE_X + (G.visualX - COLS) * TILE + TILE / 2;
+      if (cx2 > BASE_X - TILE) {
+        ctx.globalAlpha = 0.4;
+        drawChicken(cx2, cy);
+        ctx.globalAlpha = 1;
+      }
+    }
+  }
+
+  drawParticles();
+
+  // بارون
+  if (G.weather === 'rain') {
+    for (const cloud of G.clouds) {
+      ctx.fillStyle = 'rgba(80,80,100,0.75)';
+      ctx.beginPath();
+      ctx.ellipse(cloud.x, cloud.y, cloud.w / 2, cloud.h / 2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(100,100,120,0.7)';
+      ctx.beginPath();
+      ctx.ellipse(cloud.x - cloud.w * 0.2, cloud.y - 10, cloud.w * 0.35, cloud.h * 0.45, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(cloud.x + cloud.w * 0.2, cloud.y - 8, cloud.w * 0.35, cloud.h * 0.45, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.strokeStyle = 'rgba(150,200,255,0.6)';
+    ctx.lineWidth = 1.5;
+    for (const drop of G.rainDrops) {
+      ctx.beginPath();
+      ctx.moveTo(drop.x, drop.y);
+      ctx.lineTo(drop.x - 2, drop.y + drop.len);
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = 'rgba(50,60,90,0.15)';
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // برف
+  if (G.weather === 'snow') {
+    for (const cloud of G.clouds) {
+      ctx.fillStyle = 'rgba(180,190,210,0.7)';
+      ctx.beginPath();
+      ctx.ellipse(cloud.x, cloud.y, cloud.w / 2, cloud.h / 2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(200,210,230,0.65)';
+      ctx.beginPath();
+      ctx.ellipse(cloud.x - cloud.w * 0.2, cloud.y - 10, cloud.w * 0.35, cloud.h * 0.45, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.ellipse(cloud.x + cloud.w * 0.2, cloud.y - 8, cloud.w * 0.35, cloud.h * 0.45, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    for (const drop of G.rainDrops) {
+      ctx.beginPath();
+      ctx.arc(drop.x, drop.y, drop.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.fillStyle = 'rgba(180,200,230,0.12)';
+    ctx.fillRect(0, 0, W, H);
+  }
+}
+
+let lastT = 0;
+function loop(now) {
+  if (!lastT) lastT = now;
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  dt = Math.min(dt, 0.05);
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+
+const tg = window.Telegram?.WebApp;
+if (tg) { tg.ready(); tg.expand(); try { tg.lockOrientation && tg.lockOrientation('portrait'); } catch(e) {} }
+
+resize();
+reset();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
